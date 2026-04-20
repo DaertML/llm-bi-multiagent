@@ -1,0 +1,271 @@
+version: "3.9"
+ 
+# ─────────────────────────────────────────────
+#  Multi-Agent Business Intelligence Platform
+#  Stack: PostgreSQL · ClickHouse · OpenMetadata
+#         OpenWebUI · Python Agents
+#
+#  Ollama runs on the HOST (not in Docker).
+#  Containers reach it via host-gateway (Linux)
+#  which is aliased to host.docker.internal.
+# ─────────────────────────────────────────────
+ 
+networks:
+  bi-net:
+    driver: bridge
+ 
+volumes:
+  pg_data:
+  ch_data:
+  om_data:
+  owui_data:
+ 
+services:
+ 
+  # ── Databases ──────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: bi-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: bi_user
+      POSTGRES_PASSWORD: bi_pass
+      POSTGRES_DB: sales_db
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./scripts/init_postgres.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - bi-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bi_user -d sales_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+ 
+  clickhouse:
+    image: clickhouse/clickhouse-server:24-alpine
+    container_name: bi-clickhouse
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_USER: bi_user
+      CLICKHOUSE_PASSWORD: bi_pass
+      CLICKHOUSE_DB: analytics_db
+    volumes:
+      - ch_data:/var/lib/clickhouse
+      - ./scripts/init_clickhouse.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "8123:8123"   # HTTP
+      - "9000:9000"   # Native
+    networks:
+      - bi-net
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user=bi_user", "--password=bi_pass", "--query=SELECT 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+ 
+  # ── OpenMetadata ───────────────────────────
+  om-mysql:
+    image: mysql:8
+    container_name: bi-om-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: om_root_pass
+      MYSQL_DATABASE: openmetadata_db
+      MYSQL_USER: openmetadata_user
+      MYSQL_PASSWORD: openmetadata_password
+    volumes:
+      - om_data:/var/lib/mysql
+    networks:
+      - bi-net
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "openmetadata_user", "-popenmetadata_password"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+ 
+  om-elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.1
+    container_name: bi-om-elasticsearch
+    restart: unless-stopped
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    networks:
+      - bi-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9200/_cluster/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+ 
+  # ── DB migration init container ────────────
+  # Runs bootstrap_storage.sh migrate-all once to initialise all OM tables.
+  # The openmetadata server depends on this completing before it starts.
+  # Uses root credentials so it can CREATE tables/run DDL freely.
+  om-migrations:
+    image: openmetadata/server:1.3.4
+    container_name: bi-om-migrations
+    restart: on-failure
+    depends_on:
+      om-mysql:
+        condition: service_healthy
+      om-elasticsearch:
+        condition: service_healthy
+    environment:
+      # Use root so DDL (CREATE TABLE etc.) is not blocked by grants
+      DB_DRIVER_CLASS: com.mysql.cj.jdbc.Driver
+      DB_SCHEME: mysql
+      DB_USE_SSL: "false"
+      DB_USER: root
+      DB_USER_PASSWORD: om_root_pass
+      DB_HOST: om-mysql
+      DB_PORT: 3306
+      OM_DATABASE: openmetadata_db
+      ELASTICSEARCH_HOST: om-elasticsearch
+      ELASTICSEARCH_PORT: "9200"
+      ELASTICSEARCH_USER: ""
+      ELASTICSEARCH_PASSWORD: ""
+    # Find and run bootstrap_storage.sh regardless of WORKDIR
+    entrypoint: >
+      /bin/bash -c "
+        SCRIPT=$$(find / -name bootstrap_storage.sh 2>/dev/null | head -1);
+        if [ -z \"$$SCRIPT\" ]; then
+          echo 'ERROR: bootstrap_storage.sh not found in image';
+          exit 1;
+        fi;
+        echo \"Found migration script at: $$SCRIPT\";
+        bash $$SCRIPT migrate-all; exit $$?
+      "
+    networks:
+      - bi-net
+ 
+  openmetadata:
+    image: openmetadata/server:1.3.4
+    container_name: bi-openmetadata
+    restart: unless-stopped
+    depends_on:
+      om-mysql:
+        condition: service_healthy
+      om-elasticsearch:
+        condition: service_healthy
+      om-migrations:
+        condition: service_completed_successfully
+    environment:
+      DB_DRIVER_CLASS: com.mysql.cj.jdbc.Driver
+      DB_SCHEME: mysql
+      DB_USE_SSL: "false"
+      DB_USER: openmetadata_user
+      DB_USER_PASSWORD: openmetadata_password
+      DB_HOST: om-mysql
+      DB_PORT: 3306
+      OM_DATABASE: openmetadata_db
+      ELASTICSEARCH_SOCKET_TIMEOUT_SECS: "60"
+      ELASTICSEARCH_USER: ""
+      ELASTICSEARCH_PASSWORD: ""
+      ELASTICSEARCH_TRUST_STORE_PATH: ""
+      ELASTICSEARCH_TRUST_STORE_PASSWORD: ""
+      ELASTICSEARCH_HOST: om-elasticsearch
+      ELASTICSEARCH_PORT: "9200"
+      SERVER_HOST_API_URL: http://openmetadata:8585/api
+      AUTHORIZER_CLASS_NAME: org.openmetadata.service.security.DefaultAuthorizer
+      AUTHORIZER_REQUEST_FILTER: org.openmetadata.service.security.JwtFilter
+      AUTHORIZER_ADMIN_PRINCIPALS: "[admin]"
+      AUTHORIZER_INGESTION_PRINCIPALS: "[ingestion-bot]"
+      AUTHORIZER_PRINCIPAL_DOMAIN: "open-metadata.org"
+      AUTHENTICATION_PROVIDER: basic
+      CUSTOM_OIDC_AUTHENTICATION_PROVIDER_NAME: ""
+      AUTHENTICATION_PUBLIC_KEYS: "[http://openmetadata:8585/api/v1/system/config/jwks]"
+      AUTHENTICATION_AUTHORITY: http://openmetadata:8585
+      AUTHENTICATION_CLIENT_ID: open-metadata
+      AUTHENTICATION_CALLBACK_URL: ""
+      PIPELINE_SERVICE_CLIENT_ENDPOINT: http://om-ingestion:8080
+      PIPELINE_SERVICE_CLIENT_HEALTH_CHECK_INTERVAL: "300"
+      SERVER_PORT: "8585"
+      SERVER_ADMIN_PORT: "8586"
+      LOG_LEVEL: INFO
+    ports:
+      - "8585:8585"
+    networks:
+      - bi-net
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8585/api/v1/system/config/jwks"]
+      interval: 30s
+      timeout: 10s
+      retries: 15
+ 
+  om-ingestion:
+    image: openmetadata/ingestion:1.3.4
+    container_name: bi-om-ingestion
+    restart: unless-stopped
+    depends_on:
+      openmetadata:
+        condition: service_healthy
+    environment:
+      AIRFLOW_HOST: om-ingestion
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      DB_HOST: om-mysql
+      DB_PORT: "3306"
+      AIRFLOW_DB: airflow_db
+      DB_USER: openmetadata_user
+      DB_PASSWORD: openmetadata_password
+      OPENMETADATA_SERVER_URL: http://openmetadata:8585/api
+    ports:
+      - "8080:8080"
+    networks:
+      - bi-net
+ 
+  # ── UI ─────────────────────────────────────
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: bi-open-webui
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      OPENAI_API_BASE_URL: http://bi-agent-gateway:8000/v1
+      OPENAI_API_KEY: bi-platform-key
+      DEFAULT_MODELS: "bi-assistant"
+      WEBUI_SECRET_KEY: supersecretkey123
+    volumes:
+      - owui_data:/app/backend/data
+    ports:
+      - "3000:8080"
+    networks:
+      - bi-net
+ 
+  # ── Agent Gateway ─────────────────────────
+  bi-agent-gateway:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.agents
+    container_name: bi-agent-gateway
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    environment:
+      POSTGRES_DSN: postgresql://bi_user:bi_pass@postgres:5432/sales_db
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_USER: bi_user
+      CLICKHOUSE_PASSWORD: bi_pass
+      CLICKHOUSE_DB: analytics_db
+      OPENMETADATA_URL: http://openmetadata:8585/api/v1
+      OPENMETADATA_JWT: ""
+      OLLAMA_URL: http://host.docker.internal:11434
+      OLLAMA_MODEL: llama3.2
+      LOG_LEVEL: INFO
+    ports:
+      - "8000:8000"
+    networks:
+      - bi-net
+    # Code is baked into the image via Dockerfile – no volume mounts needed
